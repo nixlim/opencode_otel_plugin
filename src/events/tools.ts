@@ -2,7 +2,7 @@ import { SeverityNumber } from "@opentelemetry/api-logs";
 import type { LoggerProvider } from "@opentelemetry/sdk-logs";
 import type { Config } from "../config";
 import { getStandardAttributes } from "../attributes";
-import { isSessionActive } from "../session";
+import { isSessionActive, onSessionReset } from "../session";
 import { METER_NAME } from "../pipeline";
 
 const ORPHAN_TTL_MS = 600_000; // 10 minutes
@@ -18,6 +18,13 @@ export interface PermissionDecision {
 }
 
 const permissionDecisions = new Map<string, PermissionDecision>();
+
+export function initTools(): void {
+  onSessionReset(() => {
+    startTimestamps.clear();
+    permissionDecisions.clear();
+  });
+}
 
 export function recordPermissionDecision(
   callID: string,
@@ -37,16 +44,17 @@ function sweepOrphans(now: number): void {
 
 export function handleToolBefore(
   input: { tool: string; sessionID: string; callID: string },
-  _output: { args: any },
+  _output: { args: unknown },
 ): void {
+  if (!isSessionActive()) return;
   startTimestamps.set(input.callID, Date.now());
 }
 
 export function handleToolAfter(
   loggerProvider: LoggerProvider,
   config: Config,
-  input: { tool: string; sessionID: string; callID: string; args: any },
-  _output: { title: string; output: string; metadata: any },
+  input: { tool: string; sessionID: string; callID: string; args: unknown },
+  _output: { title: string; output: string; metadata: unknown },
 ): void {
   if (!isSessionActive()) return;
 
@@ -91,8 +99,8 @@ export function handleToolAfter(
 export function handleToolError(
   loggerProvider: LoggerProvider,
   config: Config,
-  input: { tool: string; sessionID: string; callID: string; args: any },
-  output: { error: Error; result?: { title: string; output: string; metadata: any } },
+  input: { tool: string; sessionID: string; callID: string; args: unknown },
+  output: { error: Error; result?: { title: string; output: string; metadata: unknown } },
 ): void {
   if (!isSessionActive()) return;
 

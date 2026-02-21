@@ -7,11 +7,6 @@ import { METER_NAME } from "../pipeline";
 
 const PROMPT_MAX_LEN = 65_536;
 
-interface TextPart {
-  type: "text";
-  text: string;
-}
-
 interface Part {
   type: string;
   [key: string]: unknown;
@@ -27,7 +22,7 @@ export function handleChatMessage(
     messageID?: string;
   },
   output: {
-    message: any;
+    message: unknown;
     parts: Part[];
   },
 ): void {
@@ -38,7 +33,8 @@ export function handleChatMessage(
   }
 
   const textParts = output.parts.filter(
-    (p): p is TextPart => p.type === "text" && typeof (p as any).text === "string",
+    (p): p is Part & { type: "text"; text: string } =>
+      p.type === "text" && typeof p.text === "string",
   );
 
   const fullText = textParts.map((p) => p.text).join("");

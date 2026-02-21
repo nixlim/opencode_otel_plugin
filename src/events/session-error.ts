@@ -19,7 +19,6 @@ export function handleSessionError(error: {
 
   const attrs: Record<string, string> = {
     ...getStandardAttributes(),
-    "event.name": "opencode.session_error",
     error: error.message,
   };
 

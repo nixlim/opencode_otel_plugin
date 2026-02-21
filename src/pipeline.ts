@@ -2,10 +2,12 @@ import {
   MeterProvider,
   PeriodicExportingMetricReader,
 } from "@opentelemetry/sdk-metrics";
+import type { PushMetricExporter } from "@opentelemetry/sdk-metrics";
 import {
   LoggerProvider,
   BatchLogRecordProcessor,
 } from "@opentelemetry/sdk-logs";
+import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
 import { Resource } from "@opentelemetry/resources";
 import * as os from "os";
 import type { Config } from "./config";
@@ -44,12 +46,12 @@ async function tryGrpcExporters(
   config: Config,
   timeoutMs: number = 5000,
 ): Promise<{
-  metricExporter: any;
-  logExporter: any;
+  metricExporter: PushMetricExporter;
+  logExporter: LogRecordExporter;
 } | null> {
   return new Promise<{
-    metricExporter: any;
-    logExporter: any;
+    metricExporter: PushMetricExporter;
+    logExporter: LogRecordExporter;
   } | null>((resolve) => {
     const timer = setTimeout(() => {
       resolve(null);
@@ -75,8 +77,8 @@ async function tryGrpcExporters(
 }
 
 async function createHttpExporters(config: Config): Promise<{
-  metricExporter: any;
-  logExporter: any;
+  metricExporter: PushMetricExporter;
+  logExporter: LogRecordExporter;
 }> {
   const [metricsHttp, logsHttp] = await Promise.all([
     import("@opentelemetry/exporter-metrics-otlp-http"),
@@ -99,7 +101,7 @@ async function createHttpExporters(config: Config): Promise<{
 export async function initPipeline(config: Config): Promise<Pipeline> {
   const resource = buildResource();
 
-  let exporters: { metricExporter: any; logExporter: any };
+  let exporters: { metricExporter: PushMetricExporter; logExporter: LogRecordExporter };
   let exporterType: "grpc" | "http";
 
   if (config.protocol === "http") {

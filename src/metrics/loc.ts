@@ -2,6 +2,7 @@ import type { Counter } from "@opentelemetry/api";
 import type { MeterProvider } from "@opentelemetry/sdk-metrics";
 import { METER_NAME } from "../pipeline";
 import { getStandardAttributes } from "../attributes";
+import { isSessionActive } from "../session";
 
 let locCounter: Counter | null = null;
 
@@ -28,6 +29,7 @@ function safeNumber(value: unknown): number {
 
 export function handleSessionDiff(diff: FileDiff[]): void {
   if (!diff || diff.length === 0) return;
+  if (!isSessionActive()) return;
   if (!locCounter) return;
 
   let totalAdded = 0;
@@ -40,12 +42,8 @@ export function handleSessionDiff(diff: FileDiff[]): void {
 
   const attrs = getStandardAttributes();
 
-  if (totalAdded > 0) {
-    locCounter.add(totalAdded, { ...attrs, type: "added" });
-  }
-  if (totalRemoved > 0) {
-    locCounter.add(totalRemoved, { ...attrs, type: "removed" });
-  }
+  locCounter.add(totalAdded, { ...attrs, type: "added" });
+  locCounter.add(totalRemoved, { ...attrs, type: "removed" });
 }
 
 export function _resetForTest(): void {

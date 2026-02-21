@@ -139,4 +139,39 @@ describe("api events", () => {
     emitApiEvents(makeMessage({ time: { created: 1000 } }));
     expect(mockEmit).not.toHaveBeenCalled();
   });
+
+  test("duplicate message ID is skipped (dedup)", () => {
+    emitApiEvents(makeMessage({ id: "msg-dup" }));
+    emitApiEvents(makeMessage({ id: "msg-dup" }));
+
+    const requestCalls = mockEmit.mock.calls.filter(
+      (c: any[]) => c[0].body === "opencode.api_request",
+    );
+    expect(requestCalls).toHaveLength(1);
+  });
+
+  test("different message IDs both emit", () => {
+    emitApiEvents(makeMessage({ id: "msg-a" }));
+    emitApiEvents(makeMessage({ id: "msg-b" }));
+
+    const requestCalls = mockEmit.mock.calls.filter(
+      (c: any[]) => c[0].body === "opencode.api_request",
+    );
+    expect(requestCalls).toHaveLength(2);
+  });
+
+  test("api_error includes duration_ms", () => {
+    emitApiEvents(
+      makeMessage({
+        error: { type: "api", message: "rate_limit", status: 429 },
+        time: { created: 1000, completed: 4000 },
+      }),
+    );
+
+    const errorCall = mockEmit.mock.calls.find(
+      (c: any[]) => c[0].body === "opencode.api_error",
+    );
+    expect(errorCall).toBeDefined();
+    expect(errorCall![0].attributes.duration_ms).toBe(3000);
+  });
 });

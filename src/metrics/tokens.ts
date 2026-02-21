@@ -3,26 +3,13 @@ import type { MeterProvider } from "@opentelemetry/sdk-metrics";
 import { METER_NAME } from "../pipeline";
 import { getStandardAttributes, updateModel } from "../attributes";
 import { isSessionActive, onSessionReset } from "../session";
+import type { AssistantMessage } from "../types";
+
+export type { AssistantMessage };
 
 let tokenCounter: Counter | null = null;
 let costCounter: Counter | null = null;
-const processedMessageIds = new Set<string>();
-
-export interface AssistantMessage {
-  id: string;
-  role: "assistant";
-  modelID: string;
-  providerID?: string;
-  cost: number;
-  tokens: {
-    input: number;
-    output: number;
-    reasoning?: number | null;
-    cache?: { read?: number; write?: number } | null;
-  };
-  time: { created: number; completed?: number };
-  error?: unknown;
-}
+let lastProcessedId: string | null = null;
 
 export function initTokenMetrics(meterProvider: MeterProvider): void {
   const meter = meterProvider.getMeter(METER_NAME);
@@ -38,16 +25,16 @@ export function initTokenMetrics(meterProvider: MeterProvider): void {
   });
 
   onSessionReset(() => {
-    processedMessageIds.clear();
+    lastProcessedId = null;
   });
 }
 
 export function processTokenMetrics(message: AssistantMessage): void {
   if (message.time.completed == null) return;
   if (!isSessionActive()) return;
-  if (processedMessageIds.has(message.id)) return;
+  if (message.id === lastProcessedId) return;
 
-  processedMessageIds.add(message.id);
+  lastProcessedId = message.id;
   updateModel(message.modelID);
 
   const attrs = getStandardAttributes();
@@ -81,5 +68,5 @@ export function processTokenMetrics(message: AssistantMessage): void {
 export function _resetForTest(): void {
   tokenCounter = null;
   costCounter = null;
-  processedMessageIds.clear();
+  lastProcessedId = null;
 }

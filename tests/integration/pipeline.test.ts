@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeAll, beforeEach, afterAll } from "bun:test";
+import { describe, expect, test, beforeAll, beforeEach, afterAll, mock } from "bun:test";
 import {
   MeterProvider,
   PeriodicExportingMetricReader,
@@ -482,6 +482,95 @@ describe("Integration: Events Content", () => {
     expect(errorRecord).toBeDefined();
     expect(errorRecord!.attributes.error).toBe("Provider connection lost");
     expect(errorRecord!.attributes.error_type).toBe("connection");
+  });
+});
+
+// ========================================================================
+// Transport Fallback Tests (gRPC → HTTP)
+// ========================================================================
+
+describe("Integration: Transport Fallback", () => {
+  let server: MockOtlpServer;
+
+  beforeAll(async () => {
+    server = await createMockOtlpServer();
+  });
+
+  afterAll(() => {
+    server.stop();
+  });
+
+  beforeEach(() => {
+    resetAllModules();
+    server.reset();
+  });
+
+  test("gRPC constructor failure falls back to HTTP and data arrives at server", { timeout: 30000 }, async () => {
+    // Mock gRPC modules to throw on constructor (simulates gRPC initialization failure)
+    mock.module("@opentelemetry/exporter-metrics-otlp-grpc", () => ({
+      OTLPMetricExporter: class {
+        constructor() { throw new Error("gRPC init failed"); }
+      },
+    }));
+    mock.module("@opentelemetry/exporter-logs-otlp-grpc", () => ({
+      OTLPLogExporter: class {
+        constructor() { throw new Error("gRPC init failed"); }
+      },
+    }));
+
+    // Use initPipeline directly with grpc protocol, pointing to mock HTTP server
+    const { initPipeline } = await import("../../src/pipeline");
+    const config = makeConfig({
+      protocol: "grpc",
+      endpoint: `localhost:${server.port}`,
+      metricInterval: 500,
+      logInterval: 500,
+    });
+
+    const pipeline = await initPipeline(config);
+
+    // Should have fallen back to HTTP
+    expect(pipeline.exporterType).toBe("http");
+
+    // Initialize session and send metrics to verify data delivery
+    initSession(pipeline.meterProvider);
+    handleSessionCreated("fallback-test-session", {});
+
+    // Force flush to export buffered data
+    await pipeline.meterProvider.forceFlush();
+    await pipeline.loggerProvider.forceFlush();
+
+    // Wait for at least one request to arrive at mock HTTP server
+    await server.waitForRequests(1, 15000);
+    expect(server.requests.length).toBeGreaterThanOrEqual(1);
+
+    await pipeline.meterProvider.shutdown();
+    await pipeline.loggerProvider.shutdown();
+  });
+
+  test("explicit HTTP protocol sends data directly without gRPC attempt", { timeout: 30000 }, async () => {
+    const { initPipeline } = await import("../../src/pipeline");
+    const config = makeConfig({
+      protocol: "http",
+      endpoint: `localhost:${server.port}`,
+      metricInterval: 500,
+      logInterval: 500,
+    });
+
+    const pipeline = await initPipeline(config);
+    expect(pipeline.exporterType).toBe("http");
+
+    initSession(pipeline.meterProvider);
+    handleSessionCreated("http-direct-test", {});
+
+    await pipeline.meterProvider.forceFlush();
+    await pipeline.loggerProvider.forceFlush();
+
+    await server.waitForRequests(1, 15000);
+    expect(server.requests.length).toBeGreaterThanOrEqual(1);
+
+    await pipeline.meterProvider.shutdown();
+    await pipeline.loggerProvider.shutdown();
   });
 });
 

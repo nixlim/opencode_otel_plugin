@@ -1,7 +1,7 @@
 import type { MeterProvider } from "@opentelemetry/sdk-metrics";
 import { METER_NAME } from "../pipeline";
 import { getStandardAttributes } from "../attributes";
-import { isSessionActive } from "../session";
+import { isSessionActive, onSessionReset } from "../session";
 
 interface Interval {
   start: number;
@@ -67,6 +67,10 @@ export function resetIntervals(): void {
 
 export function initActiveTime(meterProvider: MeterProvider): void {
   const meter = meterProvider.getMeter(METER_NAME);
+
+  onSessionReset(() => {
+    resetIntervals();
+  });
 
   const counter = meter.createObservableCounter("opencode.active_time.total", {
     description: "Cumulative active usage time",

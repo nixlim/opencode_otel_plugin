@@ -2,7 +2,7 @@ import type { Plugin } from "@opencode-ai/plugin";
 import { SeverityNumber } from "@opentelemetry/api-logs";
 import { resolveConfig } from "./config";
 import { initPipeline, getAppVersion, METER_NAME } from "./pipeline";
-import { initSession, handleSessionCreated } from "./session";
+import { initSession, handleSessionCreated, isSessionActive, onSessionReset } from "./session";
 import { gracefulShutdown } from "./shutdown";
 import { getStandardAttributes } from "./attributes";
 import { initTokenMetrics, processTokenMetrics } from "./metrics/tokens";
@@ -14,9 +14,11 @@ import {
   addLlmInterval,
 } from "./metrics/active-time";
 import {
+  initTools,
   handleToolBefore,
   handleToolAfter,
   handleToolError,
+  recordPermissionDecision,
 } from "./events/tools";
 import { handleChatMessage } from "./events/prompts";
 import {
@@ -26,6 +28,91 @@ import {
 } from "./events/permissions";
 import { initApiEvents, emitApiEvents } from "./events/api";
 import { initSessionError, handleSessionError } from "./events/session-error";
+import type { AssistantMessage } from "./types";
+
+/** Hook callback input for tool execution hooks. */
+interface ToolInput {
+  tool: string;
+  sessionID: string;
+  callID: string;
+  args: unknown;
+}
+
+/** Hook callback output for tool.execute.after. */
+interface ToolOutput {
+  title: string;
+  output: string;
+  metadata: unknown;
+}
+
+/** Hook callback output for tool.execute.error. */
+interface ToolErrorOutput {
+  error: Error;
+  result?: { title: string; output: string; metadata: unknown };
+}
+
+/** Hook callback input for chat.message. */
+interface ChatMessageInput {
+  sessionID: string;
+  agent?: string;
+  model?: { providerID: string; modelID: string };
+  messageID?: string;
+}
+
+/** Hook callback output for chat.message. */
+interface ChatMessageOutput {
+  message: unknown;
+  parts: Array<{ type: string; [key: string]: unknown }>;
+}
+
+/** Hook callback input for permission.ask. */
+interface PermissionAskInput {
+  id: string;
+  type: string;
+  callID?: string;
+  pattern?: string | string[];
+  metadata?: Record<string, unknown>;
+}
+
+/** Session error shape from session.error event. */
+interface SessionErrorData {
+  name: string;
+  data?: { message?: string };
+}
+
+/** File diff shape from session.diff event. */
+interface FileDiff {
+  file: string;
+  additions: number;
+  deletions: number;
+}
+
+/** Message info shape from message.updated event. */
+interface MessageInfo {
+  role: string;
+  time?: { created: number; completed?: number };
+  [key: string]: unknown;
+}
+
+/** Discriminated union for plugin events. */
+type PluginEvent =
+  | { type: "session.created"; properties: { info: { id: string; [key: string]: unknown } } }
+  | { type: "session.error"; properties: { error?: SessionErrorData } }
+  | { type: "session.diff"; properties: { diff: FileDiff[] } }
+  | { type: "session.idle"; properties: Record<string, unknown> }
+  | { type: "message.updated"; properties: { info: MessageInfo } }
+  | { type: "permission.replied"; properties: { permissionID: string; response: string } };
+
+/** 10-minute orphan TTL for toolStartTimes map (matches tools.ts ORPHAN_TTL_MS) */
+const ORPHAN_TTL_MS = 600_000;
+
+function sweepToolStartTimes(map: Map<string, number>, now: number): void {
+  for (const [callID, timestamp] of map) {
+    if (now - timestamp > ORPHAN_TTL_MS) {
+      map.delete(callID);
+    }
+  }
+}
 
 export const OtelMetricsPlugin: Plugin = async (_ctx) => {
   const config = resolveConfig();
@@ -38,21 +125,34 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
   initLoc(meterProvider);
   initEdits(meterProvider);
   initActiveTime(meterProvider);
+  initTools();
   initPermissions(loggerProvider);
   initApiEvents(loggerProvider);
   initSessionError(loggerProvider);
 
-  // Register shutdown handler
-  process.on("beforeExit", async () => {
-    await gracefulShutdown(meterProvider, loggerProvider);
-  });
-
   // Track tool start times for active time intervals
   const toolStartTimes = new Map<string, number>();
 
+  // Register session reset for toolStartTimes in index scope
+  onSessionReset(() => {
+    toolStartTimes.clear();
+  });
+
+  // Register shutdown handlers (once-only guard to prevent double flush)
+  let shutdownCalled = false;
+  const shutdownOnce = async () => {
+    if (shutdownCalled) return;
+    shutdownCalled = true;
+    await gracefulShutdown(meterProvider, loggerProvider);
+  };
+  process.on("beforeExit", shutdownOnce);
+  process.on("SIGINT", shutdownOnce);
+  process.on("SIGTERM", shutdownOnce);
+
   return {
-    "tool.execute.before": async (input, output) => {
+    "tool.execute.before": async (input: ToolInput, output: { args: unknown }) => {
       try {
+        if (!isSessionActive()) return;
         toolStartTimes.set(input.callID, Date.now());
         handleToolBefore(input, output);
       } catch (err) {
@@ -60,12 +160,15 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
       }
     },
 
-    "tool.execute.after": async (input, output) => {
+    "tool.execute.after": async (input: ToolInput, output: ToolOutput) => {
       try {
+        if (!isSessionActive()) return;
         handleToolAfter(loggerProvider, config, input, output);
+        const now = Date.now();
+        sweepToolStartTimes(toolStartTimes, now);
         const startTime = toolStartTimes.get(input.callID);
         if (startTime !== undefined) {
-          addToolInterval(startTime, Date.now());
+          addToolInterval(startTime, now);
           toolStartTimes.delete(input.callID);
         }
       } catch (err) {
@@ -73,23 +176,15 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
       }
     },
 
-    "tool.execute.error": async (
-      input: {
-        tool: string;
-        sessionID: string;
-        callID: string;
-        args: any;
-      },
-      output: {
-        error: Error;
-        result?: { title: string; output: string; metadata: any };
-      },
-    ) => {
+    "tool.execute.error": async (input: ToolInput, output: ToolErrorOutput) => {
       try {
+        if (!isSessionActive()) return;
         handleToolError(loggerProvider, config, input, output);
+        const now = Date.now();
+        sweepToolStartTimes(toolStartTimes, now);
         const startTime = toolStartTimes.get(input.callID);
         if (startTime !== undefined) {
-          addToolInterval(startTime, Date.now());
+          addToolInterval(startTime, now);
           toolStartTimes.delete(input.callID);
         }
       } catch (err) {
@@ -97,7 +192,7 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
       }
     },
 
-    "chat.message": async (input, output) => {
+    "chat.message": async (input: ChatMessageInput, output: ChatMessageOutput) => {
       try {
         handleChatMessage(loggerProvider, config, input, output);
       } catch (err) {
@@ -105,7 +200,7 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
       }
     },
 
-    "permission.ask": async (input, _output) => {
+    "permission.ask": async (input: PermissionAskInput, _output: unknown) => {
       try {
         handlePermissionAsk(input);
       } catch (err) {
@@ -113,7 +208,7 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
       }
     },
 
-    event: async ({ event }) => {
+    event: async ({ event }: { event: PluginEvent }) => {
       try {
         switch (event.type) {
           case "session.created": {
@@ -139,8 +234,7 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
             const error = event.properties.error;
             if (error) {
               handleSessionError({
-                message:
-                  (error as any).data?.message ?? error.name ?? "Unknown error",
+                message: error.data?.message ?? error.name ?? "Unknown error",
                 type: error.name,
               });
             }
@@ -160,9 +254,10 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
           case "message.updated": {
             const msg = event.properties.info;
             if (msg.role === "assistant") {
-              processTokenMetrics(msg as any);
-              emitApiEvents(msg as any);
-              if (msg.time?.completed) {
+              const assistantMsg = msg as unknown as AssistantMessage;
+              processTokenMetrics(assistantMsg);
+              emitApiEvents(assistantMsg);
+              if (msg.time?.completed && msg.time?.created != null) {
                 addLlmInterval(msg.time.created, msg.time.completed);
               }
             }
@@ -175,6 +270,13 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
               event.properties.response,
             );
             if (result) {
+              if (result.record.callID) {
+                recordPermissionDecision(
+                  result.record.callID,
+                  result.decision,
+                  "user",
+                );
+              }
               handleEditDecision(
                 result.record.type,
                 result.decision,
@@ -189,7 +291,7 @@ export const OtelMetricsPlugin: Plugin = async (_ctx) => {
         console.warn("[otel-plugin] Error in event handler:", err);
       }
     },
-  } as any;
+  } as Record<string, (...args: unknown[]) => Promise<void>>;
 };
 
 export default OtelMetricsPlugin;

@@ -7,7 +7,10 @@ import {
   mapResponse,
   _resetForTest,
 } from "./permissions";
-import { _resetForTest as resetSession } from "../session";
+import {
+  handleSessionCreated,
+  _resetForTest as resetSession,
+} from "../session";
 
 function createMockLoggerProvider() {
   const emitted: any[] = [];
@@ -50,6 +53,7 @@ describe("permissions", () => {
     test("permission.ask then permission.replied emits tool_decision event", () => {
       const { provider, emitted } = createMockLoggerProvider();
       initPermissions(provider);
+      handleSessionCreated("test-session", {});
 
       handlePermissionAsk({
         id: "perm-1",
@@ -62,9 +66,6 @@ describe("permissions", () => {
       expect(result).toBeDefined();
       expect(result!.decision).toBe("accept");
       expect(emitted).toHaveLength(1);
-      expect(emitted[0].attributes["event.name"]).toBe(
-        "opencode.tool_decision",
-      );
       expect(emitted[0].attributes.tool_name).toBe("write");
       expect(emitted[0].attributes.decision).toBe("accept");
       expect(emitted[0].attributes.source).toBe("user");
@@ -73,6 +74,7 @@ describe("permissions", () => {
     test("response='deny' -> decision=reject", () => {
       const { provider, emitted } = createMockLoggerProvider();
       initPermissions(provider);
+      handleSessionCreated("test-session", {});
 
       handlePermissionAsk({ id: "perm-2", type: "bash" });
       handlePermissionReplied("perm-2", "deny");
@@ -83,6 +85,7 @@ describe("permissions", () => {
     test("response='maybe' -> decision=unknown", () => {
       const { provider, emitted } = createMockLoggerProvider();
       initPermissions(provider);
+      handleSessionCreated("test-session", {});
 
       handlePermissionAsk({ id: "perm-3", type: "read" });
       handlePermissionReplied("perm-3", "maybe");
@@ -93,6 +96,7 @@ describe("permissions", () => {
     test("response='' -> decision=unknown", () => {
       const { provider, emitted } = createMockLoggerProvider();
       initPermissions(provider);
+      handleSessionCreated("test-session", {});
 
       handlePermissionAsk({ id: "perm-4", type: "read" });
       handlePermissionReplied("perm-4", "");
@@ -111,6 +115,7 @@ describe("permissions", () => {
     });
 
     test("permission record stored by callID", () => {
+      handleSessionCreated("test-session", {});
       handlePermissionAsk({
         id: "perm-5",
         type: "write",
@@ -123,6 +128,7 @@ describe("permissions", () => {
     });
 
     test("permission without callID does not store by callID", () => {
+      handleSessionCreated("test-session", {});
       handlePermissionAsk({
         id: "perm-6",
         type: "read",
@@ -133,6 +139,7 @@ describe("permissions", () => {
     });
 
     test("handlePermissionAsk stores pattern and metadata", () => {
+      handleSessionCreated("test-session", {});
       handlePermissionAsk({
         id: "perm-7",
         type: "write",
@@ -149,6 +156,7 @@ describe("permissions", () => {
     test("handlePermissionReplied returns record and decision", () => {
       const { provider } = createMockLoggerProvider();
       initPermissions(provider);
+      handleSessionCreated("test-session", {});
 
       handlePermissionAsk({
         id: "perm-8",
@@ -165,8 +173,26 @@ describe("permissions", () => {
     });
   });
 
+  describe("pre-session guard", () => {
+    test("handlePermissionAsk before session.created is silently ignored", () => {
+      // No handleSessionCreated call
+      handlePermissionAsk({
+        id: "perm-pre",
+        type: "write",
+        callID: "call-pre",
+      });
+
+      const record = getPermissionByCallID("call-pre");
+      expect(record).toBeUndefined();
+
+      const result = handlePermissionReplied("perm-pre", "allow");
+      expect(result).toBeUndefined();
+    });
+  });
+
   describe("without init (no logger)", () => {
     test("handlePermissionReplied returns result but does not emit", () => {
+      handleSessionCreated("test-session", {});
       handlePermissionAsk({ id: "perm-9", type: "write" });
       const result = handlePermissionReplied("perm-9", "allow");
 

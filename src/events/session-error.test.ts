@@ -39,9 +39,6 @@ describe("session-error", () => {
     handleSessionError({ message: "something broke", type: "runtime" });
 
     expect(emitted).toHaveLength(1);
-    expect(emitted[0].attributes["event.name"]).toBe(
-      "opencode.session_error",
-    );
     expect(emitted[0].attributes.error).toBe("something broke");
     expect(emitted[0].attributes.error_type).toBe("runtime");
   });

@@ -2,7 +2,7 @@ import { SeverityNumber } from "@opentelemetry/api-logs";
 import type { LoggerProvider } from "@opentelemetry/sdk-logs";
 import { METER_NAME } from "../pipeline";
 import { getStandardAttributes } from "../attributes";
-import { onSessionReset } from "../session";
+import { isSessionActive, onSessionReset } from "../session";
 
 export interface PermissionRecord {
   type: string;
@@ -36,6 +36,7 @@ export function handlePermissionAsk(input: {
   pattern?: string | string[];
   metadata?: Record<string, unknown>;
 }): void {
+  if (!isSessionActive()) return;
   const record: PermissionRecord = {
     type: input.type,
     callID: input.callID,
@@ -64,7 +65,6 @@ export function handlePermissionReplied(
       severityNumber: SeverityNumber.INFO,
       body: "opencode.tool_decision",
       attributes: {
-        "event.name": "opencode.tool_decision",
         tool_name: record.type,
         decision,
         source: "user",
