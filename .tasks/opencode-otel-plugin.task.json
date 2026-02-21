@@ -1,0 +1,491 @@
+{
+  "version": "0.1.0",
+  "tasks": [
+    {
+      "task_id": "scaffold-plugin-project",
+      "task_name": "Scaffold TypeScript/Bun plugin project with package.json and entry point",
+      "goal": "The project has a working package.json with all OTEL dependencies, a tsconfig.json for Bun, and a plugin entry point that exports a valid OpenCode Plugin object with empty hook registrations.",
+      "inputs": [
+        {"name": "spec", "type": "string", "constraints": "OpenCode plugin system docs", "source": "docs/03-opencode-plugin-system.md"},
+        {"name": "plugin-type-def", "type": "string", "constraints": "Plugin type from @opencode-ai/plugin", "source": "@opencode-ai/plugin npm package"}
+      ],
+      "outputs": [
+        {"name": "package-json", "type": "JSON file", "constraints": "Valid npm package.json with @opentelemetry/* and @opencode-ai/plugin deps", "destination": "package.json"},
+        {"name": "tsconfig", "type": "JSON file", "constraints": "Bun-compatible TypeScript config", "destination": "tsconfig.json"},
+        {"name": "entry-point", "type": "TypeScript file", "constraints": "Exports default Plugin object", "destination": "src/index.ts"}
+      ],
+      "acceptance": [
+        "package.json lists @opentelemetry/sdk-metrics, @opentelemetry/sdk-logs, @opentelemetry/exporter-metrics-otlp-grpc, @opentelemetry/exporter-metrics-otlp-http, @opentelemetry/exporter-logs-otlp-grpc, @opentelemetry/exporter-logs-otlp-http, and @opencode-ai/plugin as dependencies",
+        "bun install completes without errors",
+        "src/index.ts exports a default object conforming to the OpenCode Plugin type",
+        "bun build src/index.ts produces no TypeScript compilation errors"
+      ],
+      "depends_on": {"status": "N/A", "reason": "First task, no prior work exists"},
+      "constraints": ["Must use Bun as runtime (not Node.js)", "Must use TypeScript with strict mode"],
+      "files_scope": ["package.json", "tsconfig.json", "src/index.ts", "bunfig.toml"],
+      "priority": "critical",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-config-module",
+      "task_name": "Implement configuration module for env vars, plugin config, and endpoint validation",
+      "goal": "A config module reads OTEL env vars and opencode.json plugin config, resolves precedence (plugin config overrides env vars overrides defaults), validates the endpoint URL, and exposes a typed Config object.",
+      "inputs": [
+        {"name": "env-vars", "type": "map<string, string>", "constraints": "Standard OTEL env vars plus plugin-specific vars", "source": "process.env"},
+        {"name": "plugin-config", "type": "optional<map<string, string>>", "constraints": "From opencode.json plugin section", "source": "OpenCode plugin context"}
+      ],
+      "outputs": [
+        {"name": "config-object", "type": "Config", "constraints": "All fields resolved with defaults", "destination": "Return value from resolveConfig()"}
+      ],
+      "acceptance": [
+        "resolveConfig() with no env vars and no plugin config returns endpoint=localhost:4317, protocol=grpc, metricInterval=5000, logInterval=2000, logUserPrompts=false, logToolDetails=false",
+        "resolveConfig() with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:9317 returns endpoint=localhost:9317",
+        "resolveConfig() with both env var endpoint and plugin config endpoint returns the plugin config value",
+        "resolveConfig() with OTEL_EXPORTER_OTLP_ENDPOINT=not-a-url logs a warning and returns the default endpoint",
+        "resolveConfig() with OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf returns protocol=http",
+        "resolveConfig() with OTEL_METRIC_EXPORT_INTERVAL=10000 returns metricInterval=10000",
+        "resolveConfig() with OTEL_LOG_USER_PROMPTS=1 returns logUserPrompts=true",
+        "resolveConfig() with OTEL_LOG_TOOL_DETAILS=1 returns logToolDetails=true",
+        "All unit tests in src/config.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["scaffold-plugin-project"],
+      "constraints": ["Plugin config overrides env vars which override defaults", "Malformed endpoint URL must be detected and ignored with warning logged"],
+      "files_scope": ["src/config.ts", "src/config.test.ts"],
+      "priority": "critical",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-otel-pipeline",
+      "task_name": "Implement OTEL SDK initialization with gRPC/HTTP fallback and 5-second timeout",
+      "goal": "The OTEL pipeline initializes with a 5-second timeout, attempts gRPC exporter first, falls back to HTTP/protobuf on import failure or timeout, configures cumulative temporality for Sum instruments, and attaches resource attributes (service.name, service.version, os.type, os.version, host.arch).",
+      "inputs": [
+        {"name": "config", "type": "Config", "constraints": "Resolved config from config module", "source": "resolveConfig()"},
+        {"name": "package-version", "type": "optional<string>", "constraints": "From package.json or 'unknown'", "source": "import from package.json"}
+      ],
+      "outputs": [
+        {"name": "meter-provider", "type": "MeterProvider", "constraints": "Configured with cumulative temporality and periodic export", "destination": "Module-level singleton"},
+        {"name": "logger-provider", "type": "LoggerProvider", "constraints": "Configured with batch export", "destination": "Module-level singleton"},
+        {"name": "exporter-type", "type": "string", "constraints": "Either 'grpc' or 'http'", "destination": "State variable for plugin.initialized event"}
+      ],
+      "acceptance": [
+        "When gRPC exporter module imports successfully and SDK init completes within 5 seconds, the pipeline uses gRPC transport on port 4317",
+        "When gRPC exporter module import fails (simulated), the pipeline immediately falls back to HTTP on port 4318 without waiting for any timeout",
+        "When gRPC exporter loads but SDK init does not complete within 5 seconds (simulated), the pipeline aborts gRPC and falls back to HTTP on port 4318",
+        "When OTEL_EXPORTER_OTLP_PROTOCOL=grpc but gRPC import fails, the pipeline still falls back to HTTP",
+        "Resource attributes include service.name=opencode, service.version from package.json, os.type, os.version, host.arch",
+        "When package.json import fails, service.version defaults to 'unknown'",
+        "MeterProvider is configured with PeriodicExportingMetricReader at the configured interval",
+        "LoggerProvider is configured with BatchLogRecordProcessor at the configured interval",
+        "The pipeline does not set OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+        "All unit tests in src/pipeline.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-config-module"],
+      "constraints": ["Must not block OpenCode startup beyond 5 seconds", "Must not set OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "Must use cumulative temporality (OTLP default for Sum instruments)"],
+      "files_scope": ["src/pipeline.ts", "src/pipeline.test.ts"],
+      "priority": "critical",
+      "estimate": "medium"
+    },
+    {
+      "task_id": "implement-session-lifecycle",
+      "task_name": "Implement session lifecycle management with pre-session guard and state reset",
+      "goal": "The session manager captures Session.id from session.created, emits opencode.session.count metric, blocks all telemetry emission before session.created fires, and resets all cumulative state when session.created fires again.",
+      "inputs": [
+        {"name": "session-event", "type": "SessionCreatedEvent", "constraints": "Contains Session.id", "source": "session.created hook callback"},
+        {"name": "meter-provider", "type": "MeterProvider", "constraints": "Initialized OTEL meter", "source": "Pipeline module"}
+      ],
+      "outputs": [
+        {"name": "session-id", "type": "string", "constraints": "Non-empty Session.id from event", "destination": "State variable for all telemetry"},
+        {"name": "session-active", "type": "bool", "constraints": "True after session.created fires", "destination": "Guard flag checked by all hooks"},
+        {"name": "session-count-metric", "type": "OTLP metric", "constraints": "opencode.session.count with value 1", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "After session.created fires with Session.id='oc-sess-abc', getSessionId() returns 'oc-sess-abc'",
+        "isSessionActive() returns false before session.created fires",
+        "isSessionActive() returns true after session.created fires",
+        "opencode.session.count metric is emitted with value 1 after session.created",
+        "When session.created fires a second time with Session.id='sess-new', getSessionId() returns 'sess-new'",
+        "After second session.created, all cumulative counters are reset to 0",
+        "After second session.created, pending start-timestamp map is empty",
+        "After second session.created, pending permission records are empty",
+        "After second session.created, last-processed message ID is cleared",
+        "After second session.created, opencode.session.count is emitted with value 1 for the new session",
+        "All unit tests in src/session.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-otel-pipeline"],
+      "constraints": ["No telemetry emission before session.created", "No state accumulation before session.created"],
+      "files_scope": ["src/session.ts", "src/session.test.ts"],
+      "priority": "critical",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-standard-attributes",
+      "task_name": "Implement standard attributes module for terminal.type, model, app.version, and prompt.id",
+      "goal": "A standard attributes module provides terminal.type (lowercased TERM_PROGRAM, or 'unknown'), model (last seen AssistantMessage.modelID), app.version (from package.json or 'unknown'), and prompt.id (from chat.message.input.messageID), and attaches them to all metric data points and events.",
+      "inputs": [
+        {"name": "term-program", "type": "optional<string>", "constraints": "Raw TERM_PROGRAM env var", "source": "process.env.TERM_PROGRAM"},
+        {"name": "package-version", "type": "string", "constraints": "Plugin version or 'unknown'", "source": "Pipeline module"},
+        {"name": "model-id", "type": "optional<string>", "constraints": "Updated on each completed AssistantMessage", "source": "message.updated callback"},
+        {"name": "message-id", "type": "optional<string>", "constraints": "Updated on each chat.message", "source": "chat.message callback"}
+      ],
+      "outputs": [
+        {"name": "attributes", "type": "map<string, string>", "constraints": "Contains session.id, terminal.type, model, app.version, prompt.id", "destination": "Attached to all telemetry"}
+      ],
+      "acceptance": [
+        "With TERM_PROGRAM=iTerm2, getTerminalType() returns 'iterm2'",
+        "With TERM_PROGRAM=vscode, getTerminalType() returns 'vscode'",
+        "With TERM_PROGRAM=WarpTerminal, getTerminalType() returns 'warpterminal'",
+        "With TERM_PROGRAM unset, getTerminalType() returns 'unknown'",
+        "With TERM_PROGRAM='', getTerminalType() returns 'unknown'",
+        "getAppVersion() returns the package.json version when available",
+        "getAppVersion() returns 'unknown' when package.json import failed",
+        "After updateModel('claude-opus-4-6'), getModel() returns 'claude-opus-4-6'",
+        "After setPromptId('msg-42'), getPromptId() returns 'msg-42'",
+        "getStandardAttributes() returns an object with session.id, terminal.type, model, app.version",
+        "All unit tests in src/attributes.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-session-lifecycle"],
+      "constraints": ["terminal.type must be lowercased", "Empty string for TERM_PROGRAM treated as unset"],
+      "files_scope": ["src/attributes.ts", "src/attributes.test.ts"],
+      "priority": "high",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-token-cost-metrics",
+      "task_name": "Implement token usage and cost cumulative counter metrics from message.updated",
+      "goal": "The plugin emits opencode.token.usage cumulative counter metrics (type=input, output, cacheRead, cacheCreation, reasoning) and opencode.cost.usage cumulative counter on each completed AssistantMessage, with message dedup, missing field defaults, and negative cost rejection.",
+      "inputs": [
+        {"name": "assistant-message", "type": "AssistantMessage", "constraints": "From message.updated hook, must have time.completed set", "source": "message.updated callback"},
+        {"name": "session-state", "type": "SessionState", "constraints": "Must be active (session.created fired)", "source": "Session module"}
+      ],
+      "outputs": [
+        {"name": "token-metrics", "type": "list<OTLP metric>", "constraints": "opencode.token.usage with type attribute per token category", "destination": "OTLP exporter"},
+        {"name": "cost-metric", "type": "OTLP metric", "constraints": "opencode.cost.usage with model attribute", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given a completed AssistantMessage with tokens={input:1000, output:500, reasoning:200, cache:{read:300, write:50}}, five opencode.token.usage data points are emitted with correct values",
+        "Given tokens.reasoning=0, no type=reasoning data point is emitted",
+        "Given tokens.reasoning=200, a type=reasoning data point with value 200 is emitted",
+        "Given tokens={input:100, output:50} (no cache or reasoning fields), cacheRead and cacheCreation default to 0",
+        "Given tokens={input:100, output:50, cache:{}} (empty cache), cacheRead and cacheCreation are 0",
+        "Given tokens={input:100, output:50, reasoning:null}, reasoning is treated as 0 and not emitted",
+        "Given cost=0.0425 and modelID='claude-opus-4-6', opencode.cost.usage is emitted with value 0.0425 and model=claude-opus-4-6",
+        "Given cost=-1, no cost metric is emitted and a warning is logged",
+        "Given two consecutive completed messages with input=1000 then input=500, cumulative token counter for type=input is 1500",
+        "Given message.updated with time.completed undefined, no metrics are emitted",
+        "Given message.updated for AssistantMessage.id='msg-99' already processed, no duplicate metrics are emitted",
+        "Given an AssistantMessage with both error AND valid tokens/cost, token and cost metrics are still emitted",
+        "All unit tests in src/metrics/tokens.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-standard-attributes"],
+      "constraints": ["Only process messages with time.completed set", "Track last processed message ID for dedup", "Cumulative temporality for all counters"],
+      "files_scope": ["src/metrics/tokens.ts", "src/metrics/tokens.test.ts"],
+      "priority": "critical",
+      "estimate": "medium"
+    },
+    {
+      "task_id": "implement-api-events",
+      "task_name": "Implement API request and error event emission as OTLP log records",
+      "goal": "The plugin emits opencode.api_request events with model, cost_usd, duration_ms, and token breakdown on each completed response, and opencode.api_error events with error details, status_code (when extractable), and attempt=0 on LLM errors.",
+      "inputs": [
+        {"name": "assistant-message", "type": "AssistantMessage", "constraints": "Completed message from message.updated", "source": "message.updated callback"},
+        {"name": "logger", "type": "Logger", "constraints": "OTLP Logger for emitting log records", "source": "Pipeline module"}
+      ],
+      "outputs": [
+        {"name": "api-request-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.api_request with model, cost_usd, duration_ms, token attributes", "destination": "OTLP exporter"},
+        {"name": "api-error-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.api_error with model, error, status_code (optional), attempt=0", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given a completed message with modelID='claude-opus-4-6', cost=0.05, tokens={input:2000, output:800, cache:{read:500, write:100}}, time={created:1000, completed:3500}, an api_request event is emitted with model=claude-opus-4-6, cost_usd=0.05, duration_ms=2500, input_tokens=2000, output_tokens=800, cache_read_tokens=500, cache_creation_tokens=100",
+        "Given a message with providerID='anthropic', the api_request event includes provider=anthropic",
+        "Given a message with error={type:'api', message:'rate_limit', status:429}, an api_error event is emitted with error=rate_limit, status_code=429, attempt=0",
+        "Given a message with error={type:'unknown', message:'Connection reset'}, an api_error event is emitted with error=Connection reset, status_code omitted, attempt=0",
+        "Given a message with both error AND valid tokens/cost, both api_error and api_request events are emitted",
+        "duration_ms is computed as time.completed - time.created",
+        "All unit tests in src/events/api.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-token-cost-metrics"],
+      "constraints": ["api_error always has attempt=0", "status_code only included when extractable from ApiError type"],
+      "files_scope": ["src/events/api.ts", "src/events/api.test.ts"],
+      "priority": "critical",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-tool-events",
+      "task_name": "Implement tool execution events with duration tracking, orphan cleanup, and permission correlation",
+      "goal": "The plugin emits opencode.tool_result events on tool.execute.after and tool.execute.error, with tool_name, success/failure, duration_ms from start timestamps, optional tool_parameters (with 4096-char truncation), permission decision correlation via callID, and 10-minute orphan cleanup.",
+      "inputs": [
+        {"name": "tool-before", "type": "ToolExecuteBefore", "constraints": "Contains callID and tool name", "source": "tool.execute.before callback"},
+        {"name": "tool-after", "type": "ToolExecuteAfter", "constraints": "Contains callID", "source": "tool.execute.after callback"},
+        {"name": "tool-error", "type": "ToolExecuteError", "constraints": "Contains callID and error", "source": "tool.execute.error callback"},
+        {"name": "permission-records", "type": "map<string, PermissionRecord>", "constraints": "Keyed by callID", "source": "Permission module"}
+      ],
+      "outputs": [
+        {"name": "tool-result-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.tool_result", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given tool.execute.before for callID=call-1 at T=0 then tool.execute.after at T=150, an event is emitted with tool_name, success=true, duration_ms=150",
+        "Given tool.execute.before for callID=call-2 at T=0 then tool.execute.error at T=5000 with error='Command timed out', an event is emitted with success=false, error=Command timed out, duration_ms=5000",
+        "Given tool.execute.after for callID with no prior before, an event is emitted with duration_ms omitted (not 0)",
+        "Given a stale start-timestamp entry older than 10 minutes, it is evicted when the next tool.execute.after fires",
+        "Given OTEL_LOG_TOOL_DETAILS=1 and tool args JSON of 100 chars, tool_parameters contains the full JSON",
+        "Given OTEL_LOG_TOOL_DETAILS=1 and tool args JSON exceeding 4096 chars, tool_parameters is truncated to 4096 chars with '...[truncated]' appended",
+        "Given OTEL_LOG_TOOL_DETAILS unset, tool_parameters is omitted",
+        "Given a permission.ask was recorded for callID=call-5 with response='allow', the tool_result event includes decision=accept, source=user",
+        "Given no permission.ask for a callID, decision and source are omitted from tool_result",
+        "tool.execute.before does not modify output.args",
+        "All unit tests in src/events/tools.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-standard-attributes"],
+      "constraints": ["Start timestamps keyed by callID", "10-minute (600000ms) orphan eviction threshold", "Sweep on each after/error callback", "Tool parameters truncation at 4096 characters (string.length)"],
+      "files_scope": ["src/events/tools.ts", "src/events/tools.test.ts"],
+      "priority": "high",
+      "estimate": "medium"
+    },
+    {
+      "task_id": "implement-prompt-events",
+      "task_name": "Implement user prompt event emission with privacy controls and TextPart filtering",
+      "goal": "The plugin emits opencode.user_prompt events on chat.message with prompt_length (sum of TextPart character lengths), optional prompt text (when OTEL_LOG_USER_PROMPTS=1, truncated to 65536 chars), and prompt.id correlation from input.messageID.",
+      "inputs": [
+        {"name": "chat-message", "type": "ChatMessage", "constraints": "Contains output.parts array and input.messageID", "source": "chat.message callback"},
+        {"name": "config", "type": "Config", "constraints": "logUserPrompts flag", "source": "Config module"}
+      ],
+      "outputs": [
+        {"name": "user-prompt-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.user_prompt with prompt_length and optional prompt", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given parts=[{type:'text', text:'Fix the login bug'}] and OTEL_LOG_USER_PROMPTS unset, event has prompt_length=18 and no prompt attribute",
+        "Given parts=[{type:'text', text:'Fix the login bug'}] and OTEL_LOG_USER_PROMPTS=1, event has prompt_length=18 and prompt='Fix the login bug'",
+        "Given parts=[{type:'text', text:'Fix: '}, {type:'file', path:'a.ts'}, {type:'text', text:'in login'}], prompt_length=13 (FilePart excluded)",
+        "Given OTEL_LOG_USER_PROMPTS=1 and multi-part prompt, prompt attribute concatenates TextPart texts with no separator, excluding non-text parts",
+        "Given OTEL_LOG_USER_PROMPTS=1 and prompt text exceeding 65536 chars, prompt is truncated to 65536 chars with '...[truncated]' appended",
+        "Given prompt text exceeding 65536 chars, prompt_length reflects the full original length (not truncated)",
+        "Given parts=[] or no TextParts, prompt_length=0",
+        "Given input.messageID='msg-42', the event includes prompt.id=msg-42 and subsequent events also include prompt.id=msg-42",
+        "output.message and output.parts are not modified by the callback",
+        "All unit tests in src/events/prompts.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-standard-attributes"],
+      "constraints": ["Only count TextPart characters for prompt_length", "Truncation limit is 65536 characters", "Must not modify output.message or output.parts"],
+      "files_scope": ["src/events/prompts.ts", "src/events/prompts.test.ts"],
+      "priority": "high",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-permission-events",
+      "task_name": "Implement tool permission decision events with response mapping",
+      "goal": "The plugin emits opencode.tool_decision events by correlating permission.ask with permission.replied, mapping responses ('allow'->'accept', 'deny'->'reject', other->'unknown'), including source=user, and silently ignoring unknown permission IDs.",
+      "inputs": [
+        {"name": "permission-ask", "type": "PermissionAsk", "constraints": "Contains id, type, callID", "source": "permission.ask callback"},
+        {"name": "permission-replied", "type": "PermissionReplied", "constraints": "Contains permissionID and response", "source": "permission.replied callback"}
+      ],
+      "outputs": [
+        {"name": "tool-decision-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.tool_decision with tool_name, decision, source=user", "destination": "OTLP exporter"},
+        {"name": "permission-record", "type": "PermissionRecord", "constraints": "Stored by callID for tool_result correlation", "destination": "Internal state map"}
+      ],
+      "acceptance": [
+        "Given permission.ask with id=perm-1, type=write then permission.replied with permissionID=perm-1, response=allow, an event is emitted with tool_name=write, decision=accept, source=user",
+        "Given response='deny', decision=reject",
+        "Given response='maybe', decision=unknown",
+        "Given response='', decision=unknown",
+        "Given permission.replied for unknown permissionID, no event is emitted and no error occurs",
+        "permission.ask does not modify output.status",
+        "Permission record is stored by callID for tool_result event correlation",
+        "All unit tests in src/events/permissions.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-standard-attributes"],
+      "constraints": ["Response mapping: allow->accept, deny->reject, other->unknown", "Never modify output.status", "Silently ignore unknown permission IDs"],
+      "files_scope": ["src/events/permissions.ts", "src/events/permissions.test.ts"],
+      "priority": "high",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-loc-metrics",
+      "task_name": "Implement lines of code cumulative counter metrics from session.diff events",
+      "goal": "The plugin emits opencode.lines_of_code.count cumulative metrics with type=added and type=removed from session.diff FileDiff arrays, maintaining running totals across diffs, treating undefined/NaN as 0, and skipping empty diffs.",
+      "inputs": [
+        {"name": "diff-event", "type": "SessionDiffEvent", "constraints": "Contains array of FileDiff objects", "source": "session.diff callback"},
+        {"name": "session-state", "type": "SessionState", "constraints": "Must be active", "source": "Session module"}
+      ],
+      "outputs": [
+        {"name": "loc-metrics", "type": "list<OTLP metric>", "constraints": "opencode.lines_of_code.count with type=added and type=removed", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given diff=[{file:'main.ts', additions:15, deletions:3}], metrics emit type=added value=15 and type=removed value=3",
+        "Given diff=[{file:'a.ts', additions:10, deletions:2}, {file:'b.ts', additions:5, deletions:8}], type=added=15, type=removed=10",
+        "Given diff=[{file:'a.ts', additions:5, deletions:0}], type=added=5, type=removed=0",
+        "Given diff=[], no metrics are emitted",
+        "Given diff=[{additions:undefined, deletions:NaN}], values treated as 0",
+        "Given first diff with additions=15 then second diff with additions=10, cumulative type=added=25",
+        "All unit tests in src/metrics/loc.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-session-lifecycle"],
+      "constraints": ["Cumulative counters across session", "undefined/NaN treated as 0", "Empty diff array produces no metrics"],
+      "files_scope": ["src/metrics/loc.ts", "src/metrics/loc.test.ts"],
+      "priority": "high",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-code-edit-metrics",
+      "task_name": "Implement code edit tool decision metrics with language extraction",
+      "goal": "The plugin emits opencode.code_edit_tool.decision metrics for permission decisions where permission.type is 'write' or 'edit' (case-sensitive), with language extracted from file extension in permission.pattern (string or first array element) or permission.metadata.path.",
+      "inputs": [
+        {"name": "permission-record", "type": "PermissionRecord", "constraints": "From permission.ask with type, pattern, metadata", "source": "Permission events module"},
+        {"name": "decision", "type": "string", "constraints": "accept, reject, or unknown", "source": "Permission events module"}
+      ],
+      "outputs": [
+        {"name": "edit-decision-metric", "type": "OTLP metric", "constraints": "opencode.code_edit_tool.decision with tool, decision, and optional language", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given permission.type='write' and decision=accept, metric is emitted with tool=write, decision=accept",
+        "Given permission.type='edit' and decision=reject, metric is emitted with tool=edit, decision=reject",
+        "Given permission.type='bash', no metric is emitted",
+        "Given permission.type='read_file', no metric is emitted",
+        "Given permission.pattern='src/component.tsx', language=tsx",
+        "Given permission.pattern=['src/a.ts', 'src/b.py'], language=ts (first element with extension)",
+        "Given permission.pattern=['Makefile', 'README'], language is omitted (no extension found)",
+        "Given permission.pattern='Makefile', language is omitted",
+        "Given no pattern and metadata.path='/home/user/script.py', language=py",
+        "Given no pattern and no metadata.path, language is omitted",
+        "All unit tests in src/metrics/edits.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-permission-events"],
+      "constraints": ["Only 'write' and 'edit' permission types (case-sensitive)", "Extension is everything after last dot", "Array pattern uses first element with extension"],
+      "files_scope": ["src/metrics/edits.ts", "src/metrics/edits.test.ts"],
+      "priority": "medium",
+      "estimate": "small"
+    },
+    {
+      "task_id": "implement-active-time",
+      "task_name": "Implement active time tracking with interval merging algorithm",
+      "goal": "The plugin emits opencode.active_time.total as a cumulative counter reflecting the sum of non-overlapping (merged) activity intervals from tool executions and LLM responses, with interval compaction for long sessions.",
+      "inputs": [
+        {"name": "tool-intervals", "type": "list<Interval>", "constraints": "Start from tool.execute.before, end from tool.execute.after/error", "source": "Tool events module"},
+        {"name": "llm-intervals", "type": "list<Interval>", "constraints": "Start from AssistantMessage.time.created, end from time.completed", "source": "Token metrics module"},
+        {"name": "idle-signal", "type": "bool", "constraints": "From session.idle event", "source": "session.idle callback"}
+      ],
+      "outputs": [
+        {"name": "active-time-metric", "type": "OTLP metric", "constraints": "opencode.active_time.total in seconds, cumulative", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given tool T=1000-1500 and LLM T=2000-4500 (non-overlapping), active time is 3.0 seconds",
+        "Given tool T=1000-3000 and LLM T=2000-4000 (overlapping), active time is 3.0 seconds (merged T=1000-4000)",
+        "Given tool T=1000-2000 and LLM T=1000-2000 (fully overlapping), active time is 1.0 second",
+        "Given tool T=1000-5000 and LLM T=2000-3000 (contained), active time is 4.0 seconds",
+        "Given no activity, active time is 0.0 seconds",
+        "Active time is emitted as cumulative counter on each metric export interval",
+        "After merging, fully-past intervals are collapsed into cumulative seconds",
+        "All unit tests in src/metrics/active-time.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-tool-events", "implement-token-cost-metrics"],
+      "constraints": ["Intervals must be merged (union, not sum)", "Past intervals compacted to prevent unbounded list growth", "Cumulative counter emitted on metric export interval"],
+      "files_scope": ["src/metrics/active-time.ts", "src/metrics/active-time.test.ts"],
+      "priority": "medium",
+      "estimate": "medium"
+    },
+    {
+      "task_id": "implement-session-error-events",
+      "task_name": "Implement session error event emission from session.error hook",
+      "goal": "The plugin emits opencode.session_error events when session.error fires (after session.created), with error message and optional error_type attributes.",
+      "inputs": [
+        {"name": "session-error", "type": "SessionErrorEvent", "constraints": "Contains message and optional type", "source": "session.error callback"},
+        {"name": "session-state", "type": "SessionState", "constraints": "Must be active", "source": "Session module"}
+      ],
+      "outputs": [
+        {"name": "session-error-event", "type": "OTLP Log Record", "constraints": "Event name=opencode.session_error with error and optional error_type", "destination": "OTLP exporter"}
+      ],
+      "acceptance": [
+        "Given session.error with message='Provider connection lost' and type='connection', event has error='Provider connection lost' and error_type='connection'",
+        "Given session.error with only message='Unknown error' (no type), event has error='Unknown error' and error_type omitted",
+        "Given session.error fires before session.created, no event is emitted",
+        "All unit tests in src/events/session-error.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-session-lifecycle"],
+      "constraints": ["Only emit after session.created has fired"],
+      "files_scope": ["src/events/session-error.ts", "src/events/session-error.test.ts"],
+      "priority": "medium",
+      "estimate": "trivial"
+    },
+    {
+      "task_id": "implement-shutdown-flush",
+      "task_name": "Implement graceful shutdown with forceFlush on meter and logger providers",
+      "goal": "The plugin calls forceFlush() on both the meter provider and logger provider during shutdown to export buffered telemetry before process exit.",
+      "inputs": [
+        {"name": "meter-provider", "type": "MeterProvider", "constraints": "Active meter provider", "source": "Pipeline module"},
+        {"name": "logger-provider", "type": "LoggerProvider", "constraints": "Active logger provider", "source": "Pipeline module"},
+        {"name": "shutdown-signal", "type": "void", "constraints": "Plugin shutdown hook or process exit", "source": "OpenCode or process signal"}
+      ],
+      "outputs": [
+        {"name": "flushed-telemetry", "type": "void", "constraints": "All buffered metrics and events exported", "destination": "OTLP endpoint"}
+      ],
+      "acceptance": [
+        "When the shutdown handler is invoked, forceFlush() is called on the meter provider",
+        "When the shutdown handler is invoked, forceFlush() is called on the logger provider",
+        "If forceFlush() throws, the error is caught and logged (does not propagate)",
+        "All unit tests in src/shutdown.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-otel-pipeline"],
+      "constraints": ["forceFlush errors must be caught", "Best-effort: up to one export interval of data may be lost if no shutdown hook is available"],
+      "files_scope": ["src/shutdown.ts", "src/shutdown.test.ts"],
+      "priority": "high",
+      "estimate": "trivial"
+    },
+    {
+      "task_id": "wire-hook-callbacks",
+      "task_name": "Wire all hook callbacks into plugin entry point with try/catch error handling",
+      "goal": "The plugin entry point registers all hook callbacks (session.created, session.error, session.diff, session.idle, message.updated, chat.message, tool.execute.before/after/error, permission.ask/replied) with each wrapped in error-catching handlers, and emits opencode.plugin.initialized event after session.created.",
+      "inputs": [
+        {"name": "all-modules", "type": "list<Module>", "constraints": "All implemented feature modules", "source": "Previous tasks"},
+        {"name": "plugin-entry", "type": "TypeScript file", "constraints": "Existing skeleton from scaffolding", "source": "src/index.ts"}
+      ],
+      "outputs": [
+        {"name": "complete-plugin", "type": "TypeScript file", "constraints": "Fully wired Plugin object with all hooks registered", "destination": "src/index.ts"}
+      ],
+      "acceptance": [
+        "src/index.ts exports a Plugin object with event callbacks for all 11 hook types",
+        "Each hook callback is wrapped in try/catch that logs warnings and returns normally",
+        "After session.created fires, an opencode.plugin.initialized event is emitted with exporter_type, plugin_version, and endpoint",
+        "No hook callback modifies any output parameter",
+        "A TypeError thrown inside a hook callback is caught, logged, and does not propagate to OpenCode",
+        "All hooks that fire before session.created are silently ignored with no state accumulation",
+        "bun build src/index.ts produces no TypeScript compilation errors",
+        "All unit tests in src/index.test.ts pass with 0 failures"
+      ],
+      "depends_on": ["implement-token-cost-metrics", "implement-api-events", "implement-tool-events", "implement-prompt-events", "implement-permission-events", "implement-loc-metrics", "implement-code-edit-metrics", "implement-active-time", "implement-session-error-events", "implement-shutdown-flush"],
+      "constraints": ["Every callback wrapped in try/catch", "No modification of hook output parameters", "plugin.initialized event emitted after session.created"],
+      "files_scope": ["src/index.ts", "src/index.test.ts"],
+      "priority": "critical",
+      "estimate": "medium"
+    },
+    {
+      "task_id": "implement-integration-tests",
+      "task_name": "Implement integration tests with mock OTLP server for pipeline and transport verification",
+      "goal": "Integration tests verify the full OTEL pipeline by running a mock OTLP server that receives metrics and events, validating gRPC and HTTP transport, gRPC import failure fallback, gRPC timeout fallback, cumulative emission correctness across 3+ exports, silent failure on unreachable endpoint, and graceful shutdown flush.",
+      "inputs": [
+        {"name": "complete-plugin", "type": "TypeScript file", "constraints": "Fully wired plugin from wire-hook-callbacks", "source": "src/index.ts"},
+        {"name": "mock-otlp-server", "type": "TypeScript test utility", "constraints": "In-memory gRPC/HTTP server that records received telemetry", "source": "Created in this task"}
+      ],
+      "outputs": [
+        {"name": "integration-tests", "type": "TypeScript test files", "constraints": "Cover all integration test scenarios from spec", "destination": "tests/integration/"},
+        {"name": "mock-server", "type": "TypeScript utility", "constraints": "Reusable mock OTLP server", "destination": "tests/helpers/mock-otlp-server.ts"}
+      ],
+      "acceptance": [
+        "test_otel_sdk_initialization: SDK starts and session.created triggers metric to arrive at mock OTLP server",
+        "test_metrics_arrive_at_otlp_endpoint: Token and cost metrics with correct names and attributes are received by mock server",
+        "test_events_arrive_at_otlp_endpoint: Log records with correct event names and attributes are received by mock server",
+        "test_silent_failure_on_unreachable_endpoint: Plugin initializes without errors when no OTLP receiver is running",
+        "test_grpc_transport: Metrics delivered via gRPC protocol",
+        "test_http_transport: Metrics delivered via HTTP protocol when configured",
+        "test_grpc_import_failure_fallback: Simulated import error causes immediate fallback to HTTP",
+        "test_grpc_timeout_fallback: Simulated 5-second timeout causes fallback to HTTP",
+        "test_cumulative_emission_correctness: Mock server receives cumulative values with correct running totals across 3+ emissions",
+        "test_graceful_shutdown_flush: forceFlush exports buffered telemetry to mock server",
+        "All integration tests pass with 0 failures"
+      ],
+      "depends_on": ["wire-hook-callbacks"],
+      "constraints": ["Tests must account for export interval latency", "Use forceFlush() in tests for immediate export verification"],
+      "files_scope": ["tests/integration/*.test.ts", "tests/helpers/mock-otlp-server.ts"],
+      "priority": "high",
+      "estimate": "large"
+    }
+  ]
+}
